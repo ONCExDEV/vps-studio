@@ -42,7 +42,7 @@ Nothing to install on the server. Free and open source.
 
 | | |
 |---|---|
-| 📈 **Live monitoring** | Per-second metrics with an hour of history: CPU per core, memory, swap, load, disks, disk I/O, network and temperatures. Inspired by [Netdata](https://github.com/netdata/netdata). |
+| 📈 **Live monitoring** | Per-second metrics with an hour of history: CPU per core, memory, swap, load, disks, disk I/O, network and temperatures. |
 | 🚨 **Alerts and anomalies** | Warning and critical levels with hysteresis, so alerts don't flap. Values that suddenly break from their recent baseline are flagged. |
 | 💻 **Terminal** | A real terminal, so `htop`, `vim` and `tmux` just work. Several tabs per server, full colours, mouse support and scroll-back. |
 | 📁 **Files** | Browse over SFTP with breadcrumbs, sorting and filtering. Drag and drop to upload, folders included. Download, rename, permissions, folder sizes. |
