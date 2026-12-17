@@ -210,4 +210,6 @@ The program is in `target/release`. Pushing a tag such as `v2.0.0` makes GitHub 
 
 ## License
 
-[MIT](LICENSE)
+Copyright (C) 2026 ONCExDEV
+
+Licensed under the [GNU General Public License v3.0](LICENSE). You may use, change and share it, but anything you distribute that is based on it must also be released under the GPL-3.0 with its source code.
