@@ -76,7 +76,9 @@ jobs:
           path: pictures
 
   macos:
-    runs-on: macos-latest
+    # The Intel machines are far easier to get than the Apple silicon ones,
+    # and build the program for both kinds of Mac just the same.
+    runs-on: macos-26-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
