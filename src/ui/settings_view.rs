@@ -160,7 +160,7 @@ impl SettingsView {
                                     });
                                 }
                                 Section::Monitoring => {
-                                    w::setting_row(ui, "Sample every", "How often live metrics are read (1 s like Netdata).", |ui| {
+                                    w::setting_row(ui, "Sample every", "How often live metrics are read.", |ui| {
                                         ui.add(egui::DragValue::new(&mut draft.sample_seconds).range(1..=30).suffix(" s"));
                                     });
                                     w::setting_row(ui, "Notify on alerts", "Show a message when an alert is raised or cleared.", |ui| {

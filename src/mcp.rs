@@ -1,6 +1,5 @@
 //! A Model Context Protocol server, so AI assistants can look at connected
-//! servers the way Netdata's MCP does: metrics, alerts, anomalies, processes,
-//! services, logs and files.
+//! servers: metrics, alerts, anomalies, processes, services, logs and files.
 //!
 //! Transport: Streamable HTTP (JSON responses) on 127.0.0.1 only, every
 //! request needs the bearer token from Settings. `vps-studio --mcp` is a
@@ -194,7 +193,7 @@ pub async fn handle(backend: &Arc<Backend>, message: Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "vps-studio", "title": "VPS Studio", "version": crate::brand::VERSION},
-                "instructions": "Tools to inspect Linux servers that are connected in VPS Studio. Start with list_servers. Metrics are sampled every second and kept for an hour; alerts follow Netdata-style warning/critical levels. Pass `server` as the name, host or id from list_servers (it can be left out when only one server is connected)."
+                "instructions": "Tools to inspect Linux servers that are connected in VPS Studio. Start with list_servers. Metrics are sampled every second and kept for an hour; alerts have warning and critical levels. Pass `server` as the name, host or id from list_servers (it can be left out when only one server is connected)."
             }))
         }
         "ping" => Ok(json!({})),

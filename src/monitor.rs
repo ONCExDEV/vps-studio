@@ -1,8 +1,7 @@
 //! Per-second metrics for one server, kept in memory for an hour, with health
-//! alerts and simple anomaly detection, in the spirit of Netdata: collect
-//! every second, keep the history close, raise alerts from rules with a
-//! warning and a critical level, and flag values that break from the recent
-//! baseline.
+//! alerts and simple anomaly detection: collect every second, keep the
+//! history close, raise alerts from rules with a warning and a critical
+//! level, and flag values that break from the recent baseline.
 //!
 //! Collection is one round trip per sample over the session's SSH connection,
 //! reading /proc and /sys. Nothing is installed on the server.

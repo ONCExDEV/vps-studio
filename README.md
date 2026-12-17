@@ -204,7 +204,7 @@ The program is in `target/release`. Pushing a tag such as `v2.0.0` makes GitHub 
 - SSH and SFTP are [russh](https://github.com/Eugeny/russh), pure Rust, on a Tokio runtime. One connection per server carries everything: the terminal, file transfers and the per-second metrics.
 - The terminal is [alacritty_terminal](https://github.com/alacritty/alacritty), the engine of Alacritty.
 - The editor keeps files in a rope ([ropey](https://github.com/cessen/ropey)) and only lays out the lines you see, which is why large files open instantly.
-- Metrics come from one small read of `/proc` and `/sys` per second. History is kept in memory for an hour, as Netdata does.
+- Metrics come from one small read of `/proc` and `/sys` per second. History is kept in memory for an hour.
 
 </details>
 
