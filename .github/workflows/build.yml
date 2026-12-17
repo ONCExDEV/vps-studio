@@ -1,0 +1,128 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Third-party actions are pinned to a full commit, so a moved tag can never
+# change what builds the app.
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Prepare files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/vps-studio.exe dist/VPS-Studio.exe
+          @(
+            'VPS Studio'
+            ''
+            'Double-click VPS-Studio.exe to start. No installation needed.'
+            ''
+            'If Windows shows "Windows protected your PC": click More info -> Run anyway.'
+            ''
+            'Check that your download is the real one:'
+            '  gh attestation verify VPS-Studio.exe -R ${{ github.repository }}'
+            ''
+            'More info: https://github.com/${{ github.repository }}'
+          ) | Set-Content dist/README.txt -Encoding utf8
+          Compress-Archive -Path dist/* -DestinationPath dist/VPS-Studio-windows.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows
+          path: |
+            dist/VPS-Studio.exe
+            dist/VPS-Studio-windows.zip
+
+  linux:
+    # An older system, so the program also runs on older ones.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Start it on a virtual screen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb libegl1 libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 fonts-dejavu-core imagemagick x11-apps
+          bash ci/smoke-linux.sh target/release/vps-studio pictures
+      - name: Prepare files
+        run: |
+          mkdir dist
+          tar -czf dist/VPS-Studio-linux-x86_64.tar.gz --owner=0 --group=0 -C target/release vps-studio
+          ls -l target/release/vps-studio dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux
+          path: dist/VPS-Studio-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: pictures-linux
+          path: pictures
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: bash ci/mac-app.sh
+      - name: Start it
+        run: bash ci/smoke-mac.sh "dist/VPS Studio.app" pictures
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos
+          path: dist/VPS-Studio-macos.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: pictures-macos
+          path: pictures
+
+  # Only for a version tag, and only when all three systems passed.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # publish the release
+      id-token: write      # sign the build provenance
+      attestations: write  # store the build provenance
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: files
+          merge-multiple: true
+      - run: cd files && sha256sum VPS-Studio* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      # Signed proof that these files were built by this workflow from this
+      # repository. Anyone can check it with `gh attestation verify`.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: files/VPS-Studio*
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: files/*
+          name: VPS Studio ${{ github.ref_name }}
+          body_path: .github/release-notes.md
