@@ -89,7 +89,9 @@ pub enum PrivilegeKind {
     None,
 }
 
-#[derive(Default)]
+/// Cheap to clone: take a copy out of the session's lock before running
+/// something, so one slow command never holds up the other panels.
+#[derive(Default, Clone)]
 pub struct Privilege {
     pub kind: PrivilegeKind,
     pub password: Option<Zeroizing<String>>,
@@ -182,6 +184,15 @@ pub async fn run_best(remote: &dyn Remote, privilege: &Privilege, script: &str, 
         }
         None => Ok((run(remote, script, timeout).await?, false)),
     }
+}
+
+/// The command and stdin that run a script with the best rights available, for
+/// output that is streamed instead of awaited.
+pub fn best_command(privilege: &Privilege, script: &str) -> (&'static str, Zeroizing<Vec<u8>>) {
+    let (command, prefix) = privilege.wrap().unwrap_or(("sh -s", None));
+    let mut stdin = Zeroizing::new(prefix.map(|p| p.as_bytes().to_vec()).unwrap_or_default());
+    stdin.extend_from_slice(with_path(script).as_bytes());
+    (command, stdin)
 }
 
 /// Runs a script that must have root rights, or fails with a clear message.

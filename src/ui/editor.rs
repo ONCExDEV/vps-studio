@@ -311,7 +311,7 @@ impl View {
         let live = live.clone();
         tab.saving = Some(Task::spawn(ctx, async move {
             let result = if via_admin {
-                let privilege = live.session.privilege.lock().await;
+                let privilege = live.session.privilege.lock().await.clone();
                 crate::files::write_text_elevated(live.session.ssh.as_ref(), &privilege, &path, &content, mtime, force).await
             } else {
                 let sftp = live.session.sftp().await?;

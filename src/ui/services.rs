@@ -46,7 +46,7 @@ impl View {
     fn refresh(&mut self, ctx: &egui::Context, cx: &Ctx) {
         let session = cx.live.session.clone();
         self.task = Some(Task::spawn(ctx, async move {
-            let privilege = session.privilege.lock().await;
+            let privilege = session.privilege.lock().await.clone();
             let profile = session.profile.read().await.clone();
             services::list(session.ssh.as_ref(), &privilege, &profile).await
         }));
@@ -205,7 +205,7 @@ impl View {
             let server = cx.live.name().to_owned();
             self.busy = Some(name.clone());
             self.action = Some(Task::spawn(&ctx, async move {
-                let privilege = session.privilege.lock().await;
+                let privilege = session.privilege.lock().await.clone();
                 let profile = session.profile.read().await.clone();
                 let r = services::act(session.ssh.as_ref(), &privilege, &profile, &name, &action).await;
                 crate::store::audit(&server, &format!("service.{action}"), &name, r.is_ok(), "");

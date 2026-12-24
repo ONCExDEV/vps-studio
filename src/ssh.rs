@@ -239,7 +239,7 @@ impl SshConnection {
     /// Runs a command on its own channel and collects its output.
     pub async fn exec(&self, command: &str, stdin: Option<&[u8]>, timeout: Duration) -> AppResult<ExecOutput> {
         let run = async {
-            let mut channel = self.open_session().await?;
+            let mut channel = OpenChannel(Some(self.open_session().await?));
             channel.exec(true, command.as_bytes().to_vec()).await?;
             if let Some(input) = stdin {
                 channel.data(input).await?;
@@ -261,6 +261,7 @@ impl SshConnection {
                     return Err(AppError::msg("The command produced too much output"));
                 }
             }
+            channel.finished();
             Ok(ExecOutput { stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned(), code })
         };
         tokio::time::timeout(timeout, run).await.map_err(|_| AppError::Timeout("The server took too long to answer".into()))?
@@ -269,6 +270,40 @@ impl SshConnection {
     pub async fn disconnect(&self) {
         let handle = self.handle.lock().await;
         let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+}
+
+/// A channel that is closed when the work on it is stopped halfway (cancelled,
+/// timed out, no longer followed). russh does not do that by itself, and then
+/// the command keeps running on the server and keeps its session slot.
+pub struct OpenChannel(pub Option<russh::Channel<client::Msg>>);
+
+impl OpenChannel {
+    /// The server closed it already; nothing left to do.
+    pub fn finished(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for OpenChannel {
+    type Target = russh::Channel<client::Msg>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("channel in use")
+    }
+}
+
+impl std::ops::DerefMut for OpenChannel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("channel in use")
+    }
+}
+
+impl Drop for OpenChannel {
+    fn drop(&mut self) {
+        let (Some(channel), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) else { return };
+        runtime.spawn(async move {
+            let _ = channel.close().await;
+        });
     }
 }
 

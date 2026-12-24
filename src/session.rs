@@ -175,9 +175,11 @@ impl Session {
 
     /// Runs a script and streams its output line by line until stopped.
     pub async fn stream_lines(self: &Arc<Self>, script: String, on_line: impl Fn(String) + Send + 'static) -> AppResult<String> {
-        let mut channel = self.ssh.open_session().await?;
-        channel.exec(true, b"sh -s".to_vec()).await?;
-        channel.data(script.as_bytes()).await?;
+        let privilege = self.privilege.lock().await.clone();
+        let (command, stdin) = crate::system::best_command(&privilege, &script);
+        let mut channel = crate::ssh::OpenChannel(Some(self.ssh.open_session().await?));
+        channel.exec(true, command.as_bytes().to_vec()).await?;
+        channel.data(&stdin[..]).await?;
         channel.eof().await?;
         let id = uuid::Uuid::new_v4().to_string();
         let task = tokio::spawn(async move {
@@ -195,7 +197,8 @@ impl Session {
                     _ => {}
                 }
             }
-            let _ = channel.close().await;
+            // Stopped or ended: either way the channel closes when it is dropped.
+            drop(channel);
         });
         self.streams.lock().await.insert(id.clone(), task);
         Ok(id)

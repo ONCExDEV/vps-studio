@@ -213,7 +213,7 @@ impl View {
                     let name = cx.live.name().to_owned();
                     let sig = signal;
                     self.action = Some(Task::spawn(ctx, async move {
-                        let privilege = session.privilege.lock().await;
+                        let privilege = session.privilege.lock().await.clone();
                         let r = processes::signal(session.ssh.as_ref(), &privilege, p.pid, sig).await;
                         crate::store::audit(&name, "process.signal", &format!("{} {}", sig, p.pid), r.is_ok(), "");
                         r.map(|_| format!("Sent {sig} to {}", p.name))

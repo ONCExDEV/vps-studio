@@ -435,7 +435,7 @@ async fn call(backend: &Arc<Backend>, name: &str, args: &Value) -> Result<Value,
         }
         "list_services" => {
             let l = target(backend, args)?;
-            let privilege = l.session.privilege.lock().await;
+            let privilege = l.session.privilege.lock().await.clone();
             let profile = l.session.profile.read().await.clone();
             let mut list = system::services::list(l.session.ssh.as_ref(), &privilege, &profile).await.map_err(e)?;
             let state = arg_str(args, "state").unwrap_or("all");
@@ -463,7 +463,7 @@ async fn call(backend: &Arc<Backend>, name: &str, args: &Value) -> Result<Value,
                 }
             };
             let query = system::logs::LogQuery { kind: kind.into(), id, lines: arg_u64(args, "lines", 200, 2000) as u32, max_priority: args.get("max_priority").and_then(Value::as_u64).map(|p| p.min(7) as u8), since: String::new(), boot: false };
-            let privilege = l.session.privilege.lock().await;
+            let privilege = l.session.privilege.lock().await.clone();
             let mut result = system::logs::read(l.session.ssh.as_ref(), &privilege, &query).await.map_err(e)?;
             if let Some(g) = arg_str(args, "grep") {
                 let g = g.to_lowercase();
@@ -472,7 +472,7 @@ async fn call(backend: &Arc<Backend>, name: &str, args: &Value) -> Result<Value,
             if let Some(p) = query.max_priority {
                 result.entries.retain(|x| x.priority <= p);
             }
-            let lines: Vec<String> = result.entries.iter().map(|x| format!("{} {}[{}] p{}: {}", x.time_text, x.source, x.pid.map(|p| p.to_string()).unwrap_or_default(), x.priority, x.message)).collect();
+            let lines: Vec<String> = result.entries.iter().map(|x| (x, x.timestamp.map(|t| crate::ui::fmt::datetime(t / 1000)).unwrap_or_else(|| x.time_text.clone()))).map(|(x, time)| format!("{time} {}[{}] p{}: {}", x.source, x.pid.map(|p| p.to_string()).unwrap_or_default(), x.priority, x.message)).collect();
             Ok(json!({"server": l.name(), "notice": result.notice, "count": lines.len(), "lines": lines}))
         }
         "list_directory" => {
@@ -500,7 +500,7 @@ async fn call(backend: &Arc<Backend>, name: &str, args: &Value) -> Result<Value,
         }
         "security_scan" => {
             let l = target(backend, args)?;
-            let privilege = l.session.privilege.lock().await;
+            let privilege = l.session.privilege.lock().await.clone();
             let profile = l.session.profile.read().await.clone();
             let report = system::security::scan(l.session.ssh.as_ref(), &privilege, &profile).await.map_err(e)?;
             Ok(json!(report))
