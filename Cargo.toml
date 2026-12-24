@@ -1,6 +1,6 @@
 [package]
 name = "vps-studio"
-version = "2.0.0"
+version = "2.1.0"
 description = "A fast, native control panel for your Linux servers over SSH."
 repository = "https://github.com/ONCExDEV/vps-studio"
 edition = "2021"
