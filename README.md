@@ -45,12 +45,12 @@ Nothing to install on the server. Free and open source.
 | 📈 **Live monitoring** | Per-second metrics with an hour of history: CPU per core, memory, swap, load, disks, disk I/O, network and temperatures. |
 | 🚨 **Alerts and anomalies** | Warning and critical levels with hysteresis, so alerts don't flap. Values that suddenly break from their recent baseline are flagged. |
 | 💻 **Terminal** | A real terminal, so `htop`, `vim` and `tmux` just work. Several tabs per server, full colours, mouse support and scroll-back. |
-| 📁 **Files** | Browse over SFTP with breadcrumbs, sorting and filtering. Drag and drop to upload, folders included. Download, rename, permissions, folder sizes. |
+| 📁 **Files** | Browse over SFTP with breadcrumbs, sorting and filtering. Drag and drop to upload, folders included. Download, rename, permissions. One click shows how big every folder is, or everything on the whole server. |
 | 📝 **Editor for big files** | Opens files of hundreds of megabytes without slowing down. Syntax highlighting, find and replace, go to line, undo. It won't overwrite changes someone else made in the meantime. |
 | ⚙️ **Processes** | Live table sorted by CPU or memory. Send `TERM`, `KILL`, `HUP` and other signals. |
 | 🧩 **Services** | Start, stop, restart, enable and disable services, with their logs one click away. Works with systemd, OpenRC, runit and SysV. |
 | 📜 **Logs** | The systemd journal with real priorities, plain files in `/var/log`, or BusyBox `logread`. Follow mode, level filter, search. |
-| 🛡️ **Security check** | A read-only audit with a score: SSH settings and ciphers, firewall (ufw, firewalld, nftables, iptables), exposed databases, Docker ports, sudo rules, failed logins. Every finding comes with a fix to copy. |
+| 🛡️ **Security check** | A read-only audit with a score: SSH settings and ciphers, firewall (ufw, firewalld, nftables, iptables), exposed databases, Docker ports, sudo rules, failed logins. Sorted by what to fix first, in plain words, with why it matters and a command to copy. |
 | 🔗 **Tunnels** | Forward a local port to a service on the server, such as PostgreSQL, MySQL or Redis, in one click. |
 | 🤖 **AI assistants** | A built-in [MCP](https://modelcontextprotocol.io) server lets Claude and other assistants read health, alerts, logs and files. Commands and file changes stay off until you turn them on. |
 | 🔐 **Encrypted vault** | Passwords and passphrases are encrypted (XChaCha20-Poly1305), with the key in your system keychain or behind an app password (Argon2id). |
@@ -212,4 +212,4 @@ The program is in `target/release`. Pushing a tag such as `v2.0.0` makes GitHub 
 
 Copyright (C) 2026 ONCExDEV
 
-Licensed under the [GNU General Public License v3.0](LICENSE). You may use, change and share it, but anything you distribute that is based on it must also be released under the GPL-3.0 with its source code.
+Licensed under the [Apache License 2.0](LICENSE). You may use, change and share it, also commercially, as long as you keep the license and the [NOTICE](NOTICE) with the author's name.
