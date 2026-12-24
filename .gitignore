@@ -1,5 +1,6 @@
 /target
-/netdata
 *.tmp
 *.download
 *.old
+.DS_Store
+Thumbs.db
