@@ -15,7 +15,7 @@ use super::widgets::{self as w, Kind};
 use super::{fmt, Action, Ctx};
 use crate::backend::Live;
 use crate::error::{AppError, AppResult};
-use crate::files::{self, Entry, Listing, Transfer};
+use crate::files::{self, Entry, FolderSize, Listing, SizeCache, Sizes, Transfer};
 use crate::rt::{take, Task};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,12 +36,35 @@ enum Dialog {
 struct TransferRow {
     name: String,
     upload: bool,
-    total: u64,
     progress: Arc<Transfer>,
     task: Task<AppResult<String>>,
     started: Instant,
     result: Option<Result<String, String>>,
     finished: Option<Instant>,
+}
+
+/// What the visible rows depend on; they are only rebuilt when this changes.
+#[derive(PartialEq)]
+struct RowKey {
+    revision: u64,
+    filter: String,
+    sort: SortBy,
+    descending: bool,
+    hidden: bool,
+}
+
+/// A measurement of folder sizes that is still running.
+struct Measuring {
+    root: String,
+    started: Instant,
+    task: Task<AppResult<Sizes>>,
+}
+
+/// The line under the toolbar once folder sizes are known.
+struct Measured {
+    root: String,
+    total: u64,
+    incomplete: bool,
 }
 
 pub struct View {
@@ -58,8 +81,15 @@ pub struct View {
     editing_path: Option<String>,
     dialog: Option<Dialog>,
     op: Option<Task<AppResult<String>>>,
-    sizes: Option<Task<AppResult<files::Sizes>>>,
-    folder_sizes: std::collections::HashMap<String, u64>,
+    /// Paths being deleted with their size, to correct the folder sizes after.
+    deleting: Vec<(String, u64)>,
+    measuring: Option<Measuring>,
+    measured: Option<Measured>,
+    folder_sizes: SizeCache,
+    /// Goes up when the listing or the folder sizes change.
+    revision: u64,
+    row_key: Option<RowKey>,
+    rows: Arc<Vec<Entry>>,
     transfers: Vec<TransferRow>,
     started: bool,
 }
@@ -80,8 +110,13 @@ impl View {
             editing_path: None,
             dialog: None,
             op: None,
-            sizes: None,
-            folder_sizes: Default::default(),
+            deleting: Vec::new(),
+            measuring: None,
+            measured: None,
+            folder_sizes: SizeCache::default(),
+            revision: 0,
+            row_key: None,
+            rows: Arc::default(),
             transfers: Vec::new(),
             started: false,
         }
@@ -140,7 +175,7 @@ impl View {
                     self.path = listing.path.clone();
                     self.listing = Some(listing);
                     self.error = None;
-                    self.folder_sizes.clear();
+                    self.revision += 1;
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -171,7 +206,7 @@ impl View {
                 Err(_) => continue,
             };
             let total: u64 = entries.iter().map(|(p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-            let progress = files::new_transfer();
+            let progress = files::new_transfer(total);
             let live2 = live.clone();
             let p2 = progress.clone();
             let dir2 = dir.clone();
@@ -187,7 +222,7 @@ impl View {
                 crate::store::audit(live2.name(), "file.upload", &dir2, true, "");
                 Ok(dir2)
             });
-            self.transfers.push(TransferRow { name, upload: true, total, progress, task, started: Instant::now(), result: None, finished: None });
+            self.transfers.push(TransferRow { name, upload: true, progress, task, started: Instant::now(), result: None, finished: None });
         }
     }
 
@@ -199,12 +234,11 @@ impl View {
         };
         let Some((target, single)) = folder else { return };
         for entry in entries {
-            let progress = files::new_transfer();
+            let progress = files::new_transfer(if entry.kind == "dir" { 0 } else { entry.size });
             let p2 = progress.clone();
             let live2 = live.clone();
             let target = target.clone();
             let name = entry.name.clone();
-            let total = entry.size;
             let task = Task::spawn(ctx, async move {
                 let sftp = live2.session.sftp().await?;
                 if single {
@@ -213,30 +247,120 @@ impl View {
                 }
                 let base = files::parent(&entry.path).unwrap_or_else(|| "/".into());
                 let list = files::remote_files(&sftp, &entry.path, &base).await?;
+                p2.total.store(list.iter().map(|(_, _, size)| size).sum(), Ordering::Relaxed);
                 for (remote, rel, _) in list {
                     let local = target.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
                     files::download_file(&sftp, &remote, &files::free_local_name(&local), &p2, |_| {}).await?;
                 }
                 Ok(target.display().to_string())
             });
-            self.transfers.push(TransferRow { name, upload: false, total, progress, task, started: Instant::now(), result: None, finished: None });
+            self.transfers.push(TransferRow { name, upload: false, progress, task, started: Instant::now(), result: None, finished: None });
         }
     }
 
-    fn sorted_entries(&self) -> Vec<Entry> {
+    /// The rows to show: filtered and sorted, kept until something changes.
+    fn rows(&mut self, hidden: bool) -> Arc<Vec<Entry>> {
+        let key = RowKey { revision: self.revision, filter: self.filter.clone(), sort: self.sort, descending: self.descending, hidden };
+        if self.row_key.as_ref() != Some(&key) {
+            self.rows = Arc::new(self.sorted_entries(hidden));
+            self.row_key = Some(key);
+        }
+        self.rows.clone()
+    }
+
+    fn size_of(&self, entry: &Entry) -> u64 {
+        match self.folder_sizes.get(&entry.path) {
+            Some(FolderSize::Bytes(bytes)) if entry.kind == "dir" => bytes,
+            // A link to a folder takes no space itself.
+            _ if entry.kind == "dir" || entry.target_kind.as_deref() == Some("dir") => 0,
+            _ => entry.size,
+        }
+    }
+
+    /// Measures a folder and everything in it. With "/" that is every disk.
+    fn measure(&mut self, ctx: &egui::Context, live: &Arc<Live>, root: String) {
+        if let Some(running) = self.measuring.take() {
+            running.task.abort();
+        }
+        let live = live.clone();
+        let path = root.clone();
+        let task = Task::spawn(ctx, async move {
+            let privilege = live.session.privilege.lock().await.clone();
+            files::sizes(live.session.ssh.as_ref(), &privilege, &path).await
+        });
+        self.measured = None;
+        self.measuring = Some(Measuring { root, started: Instant::now(), task });
+    }
+
+    /// One slim line: busy measuring, or the result.
+    fn size_line(&mut self, ui: &mut Ui, cx: &mut Ctx) {
+        let mut cancel = false;
+        let mut close = false;
+        let mut everything = false;
+        if self.measuring.is_none() && self.measured.is_none() {
+            return;
+        }
+        let place = |root: &str| if root == "/" { "the whole server".to_owned() } else { root.to_owned() };
+        Frame::new().fill(SURFACE_2).inner_margin(Margin::symmetric(16, 5)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                if let Some(m) = &self.measuring {
+                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT_HOVER));
+                    ui.label(RichText::new(format!("Measuring {}…", place(&m.root))).color(TEXT_2));
+                    ui.label(RichText::new(format!("{} s", m.started.elapsed().as_secs())).size(12.0).color(TEXT_3));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        cancel = w::button(ui, Kind::Ghost, None, "Cancel").clicked();
+                    });
+                } else if let Some(m) = &self.measured {
+                    icons::show(ui, Icon::Disk, 14.0, ACCENT_HOVER);
+                    let name = if m.root == "/" { "Whole server" } else { &m.root };
+                    ui.label(RichText::new(format!("{name}: {}", fmt::bytes(m.total as f64))).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = w::icon_button(ui, Icon::X, "Hide this line").clicked();
+                        if m.root != "/" {
+                            everything = w::button(ui, Kind::Ghost, None, "Measure the whole server").clicked();
+                        }
+                        if self.sort != SortBy::Size && w::button(ui, Kind::Ghost, None, "Biggest first").clicked() {
+                            self.sort = SortBy::Size;
+                            self.descending = true;
+                        }
+                        if m.incomplete {
+                            let can_unlock = cx.live.session.privilege.try_lock().map(|p| p.status().can_unlock).unwrap_or(false);
+                            if can_unlock && w::button(ui, Kind::Ghost, Some(Icon::Unlock), "Unlock admin").clicked() {
+                                cx.actions.push(Action::UnlockPrivilege);
+                            }
+                            ui.add(egui::Label::new(RichText::new("Some folders are private to other users, so the real size is larger.").size(12.0).color(WARN)).truncate());
+                        }
+                    });
+                }
+            });
+        });
+        if cancel {
+            if let Some(m) = self.measuring.take() {
+                m.task.abort();
+            }
+        }
+        if close {
+            self.measured = None;
+        }
+        if everything {
+            let (ctx, live) = (ui.ctx().clone(), cx.live.clone());
+            self.measure(&ctx, &live, "/".into());
+        }
+    }
+
+    fn sorted_entries(&self, hidden: bool) -> Vec<Entry> {
         let Some(listing) = &self.listing else { return Vec::new() };
         let needle = self.filter.to_lowercase();
-        let mut list: Vec<Entry> = listing.entries.iter().filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle)).cloned().collect();
+        let shown = |e: &&Entry| if needle.is_empty() { hidden || !e.name.starts_with('.') } else { e.name.to_lowercase().contains(&needle) };
+        let mut list: Vec<Entry> = listing.entries.iter().filter(shown).cloned().collect();
         let is_dir = |e: &Entry| e.kind == "dir" || e.target_kind.as_deref() == Some("dir");
         list.sort_by(|a, b| {
             let dirs = is_dir(b).cmp(&is_dir(a));
             let ord = match self.sort {
                 SortBy::Name => files::natural_cmp(&a.name, &b.name),
-                SortBy::Size => {
-                    let sa = self.folder_sizes.get(&a.path).copied().unwrap_or(a.size);
-                    let sb = self.folder_sizes.get(&b.path).copied().unwrap_or(b.size);
-                    sa.cmp(&sb)
-                }
+                SortBy::Size => self.size_of(a).cmp(&self.size_of(b)),
                 SortBy::Modified => a.modified.cmp(&b.modified),
             };
             dirs.then(if self.descending { ord.reverse() } else { ord })
@@ -255,8 +379,12 @@ impl View {
         }
         self.background(cx);
         if let Some(result) = take(&mut self.op) {
+            let deleted = std::mem::take(&mut self.deleting);
             match result {
                 Ok(msg) => {
+                    for (path, size) in deleted {
+                        self.folder_sizes.removed(&path, size);
+                    }
                     if !msg.is_empty() {
                         cx.success(msg);
                     }
@@ -265,13 +393,13 @@ impl View {
             }
             self.refresh(&ctx, &live);
         }
-        if let Some(result) = take(&mut self.sizes) {
+        if let Some(result) = self.measuring.as_ref().and_then(|m| m.task.poll()) {
+            self.measuring = None;
             match result {
-                Ok(s) => {
-                    self.folder_sizes = s.sizes;
-                    if let Some(w) = s.warning {
-                        cx.info(w);
-                    }
+                Ok(sizes) => {
+                    self.measured = Some(Measured { root: sizes.root.clone(), total: sizes.folders.get(&sizes.root).copied().unwrap_or(0), incomplete: sizes.incomplete });
+                    self.folder_sizes.add(sizes);
+                    self.revision += 1;
                 }
                 Err(e) => cx.error(e.to_string()),
             }
@@ -283,8 +411,6 @@ impl View {
             self.upload(&ctx, &live, dropped);
         }
         let hovering_files = ui.input(|i| !i.raw.hovered_files.is_empty());
-
-        let entries = self.sorted_entries();
 
         // Toolbar
         Frame::new().fill(SURFACE_1).inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 10 }).show(ui, |ui| {
@@ -305,7 +431,7 @@ impl View {
                 }
                 ui.add_space(6.0);
                 // Breadcrumb or editable path.
-                let path_width = (ui.available_width() - 420.0).max(200.0);
+                let path_width = (ui.available_width() - 512.0).max(160.0);
                 if let Some(text) = &mut self.editing_path {
                     let r = w::input(ui, text, "/path/to/folder", path_width);
                     if w::submitted(ui, &r) {
@@ -386,10 +512,8 @@ impl View {
                                 self.upload(&ctx, &live, vec![p]);
                             }
                         }
-                        if ui.button("Calculate folder sizes").clicked() {
-                            let dirs: Vec<String> = entries.iter().filter(|e| e.kind == "dir").map(|e| e.path.clone()).collect();
-                            let live2 = live.clone();
-                            self.sizes = Some(Task::spawn(&ctx, async move { files::sizes(&live2.session.ssh, &dirs).await }));
+                        if ui.button("Measure the whole server").clicked() {
+                            self.measure(&ctx, &live, "/".into());
                         }
                         if ui.button("Open terminal here").clicked() {
                             cx.actions.push(Action::TerminalAt(self.current_dir()));
@@ -398,7 +522,7 @@ impl View {
                             ui.ctx().copy_text(self.current_dir());
                         }
                         let mut hidden = settings.show_hidden_files;
-                        if ui.checkbox(&mut hidden, "Show hidden files").changed() {
+                        if w::checkbox(ui, &mut hidden, "Show hidden files").changed() {
                             let mut s = cx.backend.settings.write();
                             s.show_hidden_files = hidden;
                             s.save();
@@ -410,14 +534,19 @@ impl View {
                     if w::icon_button(ui, Icon::FolderPlus, "New folder").clicked() {
                         self.dialog = Some(Dialog::NewFolder(String::new()));
                     }
+                    let sizes = w::button_enabled(ui, Kind::Secondary, Some(Icon::Disk), "Sizes", self.measuring.is_none());
+                    if sizes.on_hover_text("Show how big every folder is, with everything in it").clicked() {
+                        let root = self.current_dir();
+                        self.measure(&ctx, &live, root);
+                    }
                     ui.add_space(6.0);
                     w::search(ui, &mut self.filter, "Filter", 170.0);
                 });
             });
         });
 
-        let show_hidden = settings.show_hidden_files;
-        let visible: Vec<Entry> = entries.into_iter().filter(|e| show_hidden || !e.name.starts_with('.') || !self.filter.is_empty()).collect();
+        self.size_line(ui, cx);
+        let visible = self.rows(settings.show_hidden_files);
 
         // Transfers
         if !self.transfers.is_empty() {
@@ -425,11 +554,12 @@ impl View {
                 let mut cancel = None;
                 for (i, t) in self.transfers.iter().enumerate() {
                     let done = t.progress.done.load(Ordering::Relaxed);
+                    let total = t.progress.total.load(Ordering::Relaxed);
                     let secs = t.started.elapsed().as_secs_f64().max(0.1);
                     ui.horizontal(|ui| {
                         icons::show(ui, if t.upload { Icon::Upload } else { Icon::Download }, 14.0, TEXT_3);
                         ui.add_sized(vec2(200.0, 18.0), egui::Label::new(RichText::new(&t.name).color(TEXT)).truncate());
-                        let frac = if t.total > 0 { done as f32 / t.total as f32 } else { 0.0 };
+                        let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
                         let color = match &t.result {
                             Some(Ok(_)) => OK,
                             Some(Err(_)) => DANGER,
@@ -439,7 +569,7 @@ impl View {
                         let status = match &t.result {
                             Some(Ok(_)) => "Done".to_owned(),
                             Some(Err(e)) => e.clone(),
-                            None => format!("{} of {} · {}", fmt::bytes(done as f64), fmt::bytes(t.total as f64), fmt::rate(done as f64 / secs)),
+                            None => format!("{} of {} · {}", fmt::bytes(done as f64), fmt::bytes(total as f64), fmt::rate(done as f64 / secs)),
                         };
                         ui.label(RichText::new(status).size(12.0).color(TEXT_3));
                         if t.result.is_none() {
@@ -523,7 +653,12 @@ impl View {
                 let label = if e.kind == "link" { format!("{} →", e.name) } else { e.name.clone() };
                 w::clipped_text(ui, Rect::from_min_max(Pos2::new(x + 24.0, row.top()), Pos2::new(x + name_w - 12.0, row.bottom())), &label, body(13.0), if e.name.starts_with('.') { TEXT_2 } else { TEXT }, false);
                 x += name_w;
-                let size = if is_dir { self.folder_sizes.get(&e.path).map(|s| fmt::bytes(*s as f64)).unwrap_or_else(|| "—".into()) } else { fmt::bytes(e.size as f64) };
+                let size = match self.folder_sizes.get(&e.path).filter(|_| e.kind == "dir") {
+                    _ if !is_dir => fmt::bytes(e.size as f64),
+                    Some(FolderSize::Bytes(bytes)) => fmt::bytes(bytes as f64),
+                    Some(FolderSize::Small) => "< 1 MB".into(),
+                    None => "—".into(),
+                };
                 w::clipped_text(ui, Rect::from_min_size(Pos2::new(x, row.top()), vec2(size_w - 6.0, row_h)), &size, body(12.5), TEXT_3, true);
                 x += size_w;
                 let date = e.modified.map(fmt::datetime).unwrap_or_default();
@@ -541,8 +676,9 @@ impl View {
                         }
                     } else if mods.shift {
                         if let Some(last) = self.last_clicked {
-                            let (a, b) = if last < i { (last, i) } else { (i, last) };
-                            for item in &visible[a..=b.min(visible.len() - 1)] {
+                            // The list may have become shorter since the last click.
+                            let last = last.min(visible.len() - 1);
+                            for item in &visible[last.min(i)..=last.max(i)] {
                                 self.selected.insert(item.path.clone());
                             }
                         }
@@ -618,6 +754,7 @@ impl View {
                 menu_action = Some(("rename", selected[0].clone()));
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) && !selected.is_empty() {
+                // A key is pressed by accident more easily than a menu, so this always asks.
                 self.dialog = Some(Dialog::Delete(selected.clone()));
             }
             if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
@@ -672,11 +809,12 @@ impl View {
     }
 
     fn delete(&mut self, ctx: &egui::Context, live: &Arc<Live>, entries: Vec<Entry>) {
+        self.deleting = entries.iter().map(|e| (e.path.clone(), if e.kind == "dir" { 0 } else { e.size })).collect();
         self.run_op(ctx, live, "Deleted", move |live| {
             Box::pin(async move {
                 let sftp = live.session.sftp().await?;
                 for e in &entries {
-                    files::delete(&sftp, &e.path).await?;
+                    files::delete(&live.session.ssh, &sftp, &e.path).await?;
                     crate::store::audit(live.name(), "file.delete", &e.path, true, "");
                 }
                 Ok(())
@@ -724,7 +862,7 @@ impl View {
                             for bit in [4u32, 2, 1] {
                                 let mask = bit << shift;
                                 let mut on = bits & mask != 0;
-                                if ui.checkbox(&mut on, "").changed() {
+                                if w::checkbox(ui, &mut on, "").changed() {
                                     bits = if on { bits | mask } else { bits & !mask };
                                     *mode = format!("{bits:o}");
                                 }
@@ -779,9 +917,7 @@ impl View {
                 }
                 Some(Dialog::NewFile(name)) if !name.trim().is_empty() => {
                     let path = files::join(&dir, name.trim());
-                    let open = path.clone();
                     self.run_op(ctx, live, "File created", move |live| Box::pin(async move { files::create_file(&*live.session.sftp().await?, &path).await }));
-                    let _ = open;
                 }
                 Some(Dialog::Rename(entry, name)) if !name.trim().is_empty() && name.trim() != entry.name => {
                     let to = files::join(&files::parent(&entry.path).unwrap_or(dir), name.trim());

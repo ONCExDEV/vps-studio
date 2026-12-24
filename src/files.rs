@@ -205,14 +205,23 @@ pub async fn list(sftp: &SftpSession, path: &str, home: &str, names: &Names) -> 
         });
     }
     // Links: find out whether they point to a folder, so they open like one.
-    for entry in entries.iter_mut().filter(|e| e.kind == "link") {
-        entry.target_kind = Some(match sftp.metadata(entry.path.clone()).await {
-            Ok(target) => {
-                entry.size = target.size.unwrap_or(entry.size);
-                if kind_of(&target) == "dir" { "dir" } else { "file" }.into()
-            }
-            Err(_) => "broken".into(),
-        });
+    // Asked in groups: one by one, a folder full of links costs a round trip each.
+    let links: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].kind == "link").collect();
+    for group in links.chunks(32) {
+        let mut asked = Vec::new();
+        for i in group {
+            asked.push(sftp.metadata(entries[*i].path.clone()));
+        }
+        for (i, answer) in group.iter().zip(futures_util::future::join_all(asked).await) {
+            let entry = &mut entries[*i];
+            entry.target_kind = Some(match answer {
+                Ok(target) => {
+                    entry.size = target.size.unwrap_or(entry.size);
+                    if kind_of(&target) == "dir" { "dir" } else { "file" }.into()
+                }
+                Err(_) => "broken".into(),
+            });
+        }
     }
     entries.sort_by(|a, b| {
         let a_dir = a.kind == "dir" || a.target_kind.as_deref() == Some("dir");
@@ -418,8 +427,29 @@ fn protected(path: &str) -> bool {
     matches!(path, "/" | "." | "" | "/bin" | "/boot" | "/dev" | "/etc" | "/home" | "/lib" | "/lib64" | "/proc" | "/root" | "/sbin" | "/sys" | "/usr" | "/var")
 }
 
-/// Deletes files and folders. A link is removed as a link, never followed.
-pub fn delete<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
+/// Deletes a file or folder. A folder is removed by the server itself, which is
+/// many times faster than one request per file; without a shell it goes one by
+/// one over SFTP. A link is removed as a link, never followed.
+pub async fn delete(ssh: &SshConnection, sftp: &SftpSession, path: &str) -> AppResult<()> {
+    let path = normalize(path);
+    let Some(command) = delete_command(&path) else { return delete_one_by_one(sftp, &path).await };
+    if protected(&path) || kind_of(&sftp.symlink_metadata(path.clone()).await?) != "dir" {
+        return delete_one_by_one(sftp, &path).await;
+    }
+    match ssh.exec(&command, None, Duration::from_secs(1800)).await {
+        Ok(output) if output.ok() => Ok(()),
+        Ok(output) if output.stderr.contains("rm:") => Err(AppError::msg(output.stderr.trim().lines().last().unwrap_or_default().trim_start_matches("rm: "))),
+        Err(e @ AppError::Timeout(_)) => Err(e),
+        _ => delete_one_by_one(sftp, &path).await,
+    }
+}
+
+/// Only for full paths, so the command can never mean another place.
+fn delete_command(path: &str) -> Option<String> {
+    (path.starts_with('/') && !protected(path)).then(|| format!("rm -rf -- {}", shell_quote(path)))
+}
+
+fn delete_one_by_one<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
     Box::pin(async move {
         let path = normalize(path);
         if protected(&path) {
@@ -434,7 +464,7 @@ pub fn delete<'a>(sftp: &'a SftpSession, path: &'a str) -> std::pin::Pin<Box<dyn
             if name == "." || name == ".." {
                 continue;
             }
-            delete(sftp, &join(&path, &name)).await?;
+            delete_one_by_one(sftp, &join(&path, &name)).await?;
         }
         Ok(sftp.remove_dir(path).await?)
     })
@@ -459,71 +489,154 @@ pub async fn copy(ssh: &SshConnection, from: &str, to: &str) -> AppResult<()> {
     }
 }
 
-const VIRTUAL_FS: &[&str] = &[
-    "proc",
-    "sysfs",
-    "devtmpfs",
-    "devpts",
-    "cgroup",
-    "cgroup2fs",
-    "cgroupfs",
-    "debugfs",
-    "tracefs",
-    "securityfs",
-    "pstorefs",
-    "bpf_fs",
-    "configfs",
-    "fusectl",
-    "mqueue",
-    "hugetlbfs",
-    "autofs",
-    "binfmt_misc",
-    "efivarfs",
-    "nsfs",
-    "rpc_pipefs",
-    "selinuxfs",
-];
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+/// What one measurement found: a folder with everything below it.
+#[derive(Clone, Debug, Default)]
 pub struct Sizes {
-    pub sizes: HashMap<String, u64>,
+    pub root: String,
+    /// Bytes on disk per folder. Small folders deep down are left out.
+    pub folders: HashMap<String, u64>,
+    /// Places on another kind of file system (/proc, network shares, memory).
     pub skipped: Vec<String>,
-    pub warning: Option<String>,
+    /// Some folders could not be read, so the numbers are too low.
+    pub incomplete: bool,
 }
 
-/// Folder sizes with one `du` call. Virtual filesystems (/proc claims to be
-/// terabytes) are skipped.
-pub async fn sizes(ssh: &SshConnection, paths: &[String]) -> AppResult<Sizes> {
-    let paths: Vec<String> = paths.iter().take(300).map(|p| normalize(p)).collect();
-    if paths.is_empty() {
-        return Ok(Sizes { sizes: HashMap::new(), skipped: vec![], warning: None });
+/// How much space a folder takes, as far as it was measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FolderSize {
+    Bytes(u64),
+    /// Measured, but too small to be listed one by one.
+    Small,
+}
+
+fn inside(path: &str, folder: &str) -> bool {
+    path == folder || folder == "/" || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Everything measured in this session, so browsing on needs no new wait.
+#[derive(Default)]
+pub struct SizeCache {
+    folders: HashMap<String, u64>,
+    roots: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl SizeCache {
+    pub fn add(&mut self, sizes: Sizes) {
+        let root = sizes.root;
+        self.folders.retain(|path, _| !inside(path, &root));
+        self.skipped.retain(|path| !inside(path, &root));
+        self.roots.retain(|path| !inside(path, &root));
+        self.folders.extend(sizes.folders);
+        self.skipped.extend(sizes.skipped);
+        self.roots.push(root);
     }
-    let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
-    let types = ssh.exec(&format!("stat -f -c '%T\t%n' -- {} 2>/dev/null", quoted.join(" ")), None, Duration::from_secs(20)).await.map(|o| o.stdout).unwrap_or_default();
-    let skipped: Vec<String> = types.lines().filter_map(|l| l.split_once('\t')).filter(|(t, _)| VIRTUAL_FS.contains(&t.trim())).map(|(_, p)| p.to_owned()).collect();
-    let measure: Vec<String> = paths.iter().filter(|p| !skipped.contains(p)).map(|p| shell_quote(p)).collect();
-    if measure.is_empty() {
-        return Ok(Sizes { sizes: HashMap::new(), skipped, warning: None });
+
+    pub fn get(&self, path: &str) -> Option<FolderSize> {
+        if let Some(bytes) = self.folders.get(path) {
+            return Some(FolderSize::Bytes(*bytes));
+        }
+        let measured = self.roots.iter().any(|r| inside(path, r)) && !self.skipped.iter().any(|s| inside(path, s));
+        measured.then_some(FolderSize::Small)
     }
-    // -k works on GNU and BusyBox du alike; -x stays on one filesystem.
-    let output = ssh.exec(&format!("du -skx -- {}", measure.join(" ")), None, Duration::from_secs(300)).await?;
-    let mut sizes = HashMap::new();
-    for line in output.stdout.lines() {
-        if let Some((kb, path)) = line.split_once('\t').or_else(|| line.split_once(' ')) {
-            if let Ok(kb) = kb.trim().parse::<u64>() {
-                sizes.insert(path.trim().to_owned(), kb * 1024);
+
+    /// Something was deleted: take its size off every folder above it.
+    pub fn removed(&mut self, path: &str, file_size: u64) {
+        let size = self.folders.get(path).copied().unwrap_or(file_size);
+        self.folders.retain(|p, _| !inside(p, path));
+        for (folder, bytes) in self.folders.iter_mut() {
+            if inside(path, folder) {
+                *bytes = bytes.saturating_sub(size);
             }
         }
     }
-    let warning = output.stderr.lines().find(|l| !l.contains("No such file")).map(|l| {
-        if l.contains("Permission denied") {
-            "Some folders could not be read, so sizes may be too small.".to_owned()
-        } else {
-            l.trim().to_owned()
+}
+
+/// Folders under this size are only listed near the top, which keeps the answer
+/// for a whole disk small.
+const SMALL_KB: u64 = 1024;
+
+/// Reads a folder and everything in it with one `du`, at low priority. Other
+/// disks mounted inside are measured too; /proc (which claims to be terabytes),
+/// network shares and memory file systems are not.
+fn sizes_script(root: &str) -> String {
+    let levels = root.split('/').filter(|p| !p.is_empty()).count() + 2;
+    format!(
+        r#"D={root}
+LC_ALL=C; export LC_ALL
+[ "$D" = / ] && P=/ || P="$D/"
+case "$(stat -f -c %T -- "$D" 2>/dev/null)" in proc|sysfs|devtmpfs|cgroup*|debugfs|tracefs|securityfs) echo VIRTUAL; exit 0 ;; esac
+low=nice
+command -v ionice >/dev/null 2>&1 && ionice -c3 true 2>/dev/null && low="nice ionice -c3"
+measure() {{
+  $low du -kx -- "$1" | awk '{{ i = index($0, "\t"); p = substr($0, i + 1); q = p; n = gsub("/", "/", q); if ($1 + 0 >= {SMALL_KB} || n <= {levels}) print "D " $1 " " p }}'
+}}
+echo "R $D"
+measure "$D"
+while read -r _ m type _; do
+  case "$m" in *\\*) m=$(printf '%b' "$(printf '%s' "$m" | sed 's/\\\([0-7][0-7][0-7]\)/\\0\1/g')") ;; esac
+  case "$m" in "$P"?*) ;; *) continue ;; esac
+  case "$type" in
+    ext[234]|xfs|btrfs|zfs|f2fs|jfs|reiserfs|bcachefs|vfat|exfat|ntfs|ntfs3|fuseblk)
+      [ "$(stat -c %d -- "$m")" = "$(stat -c %d -- "$m/..")" ] && continue
+      echo "R $m"
+      measure "$m" ;;
+    *) echo "S $m" ;;
+  esac
+done < /proc/mounts
+"#,
+        root = shell_quote(root)
+    )
+}
+
+fn parse_sizes(root: &str, output: &str) -> Sizes {
+    let mut sizes = Sizes { root: root.to_owned(), ..Default::default() };
+    let mut disks: Vec<String> = Vec::new();
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("D ") {
+            if let Some((kb, path)) = rest.split_once(' ') {
+                if let Ok(kb) = kb.parse::<u64>() {
+                    sizes.folders.insert(path.to_owned(), kb * 1024);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("S ") {
+            sizes.skipped.push(path.to_owned());
+        } else if let Some(path) = line.strip_prefix("R ").filter(|p| *p != root) {
+            disks.push(path.to_owned());
         }
-    });
-    Ok(Sizes { sizes, skipped, warning })
+    }
+    // `du` stays on one disk, so a disk mounted further down is not yet part of
+    // the folders above it. Every disk adds what was measured on itself.
+    let disks: Vec<(String, u64)> = disks
+        .into_iter()
+        .map(|disk| {
+            let size = sizes.folders.get(&disk).copied().unwrap_or(0);
+            (disk, size)
+        })
+        .collect();
+    for (disk, size) in disks {
+        let mut above = parent(&disk);
+        while let Some(folder) = above.filter(|f| inside(f, root)) {
+            *sizes.folders.entry(folder.clone()).or_insert(0) += size;
+            above = parent(&folder);
+        }
+    }
+    sizes
+}
+
+/// Measures `root` and every folder in it; "/" measures the whole server.
+pub async fn sizes(remote: &dyn crate::system::Remote, privilege: &crate::system::Privilege, root: &str) -> AppResult<Sizes> {
+    let root = normalize(root);
+    let (output, _) = crate::system::run_best(remote, privilege, &sizes_script(&root), Duration::from_secs(30 * 60)).await?;
+    if output.stdout.trim() == "VIRTUAL" {
+        return Err(AppError::msg("This folder is made up by Linux itself and takes no space on the disk"));
+    }
+    let mut sizes = parse_sizes(&root, &output.stdout);
+    if !sizes.folders.contains_key(&root) {
+        return Err(AppError::msg(format!("The folder could not be measured: {}", output.stderr.lines().next().unwrap_or("no answer from the server"))));
+    }
+    sizes.incomplete = output.stderr.contains("Permission denied");
+    Ok(sizes)
 }
 
 /// Finds files by name below a folder.
@@ -561,6 +674,8 @@ pub struct TransferUpdate {
 pub struct Transfer {
     pub cancel: AtomicBool,
     pub done: AtomicU64,
+    /// Bytes to copy in total; for a folder only known once it has been read.
+    pub total: AtomicU64,
 }
 
 /// Collects the files under a local path (a file, or a folder recursively).
@@ -729,8 +844,8 @@ pub fn remote_files<'a>(sftp: &'a SftpSession, root: &'a str, base: &'a str) -> 
     })
 }
 
-pub fn new_transfer() -> Arc<Transfer> {
-    Arc::new(Transfer { cancel: AtomicBool::new(false), done: AtomicU64::new(0) })
+pub fn new_transfer(total: u64) -> Arc<Transfer> {
+    Arc::new(Transfer { cancel: AtomicBool::new(false), done: AtomicU64::new(0), total: AtomicU64::new(total) })
 }
 
 #[cfg(test)]
@@ -781,6 +896,53 @@ mod tests {
         assert!(protected("/etc"));
         assert!(!protected("/etc/nginx"));
         assert!(!protected("/home/me/tmp"));
+        assert_eq!(delete_command("/"), None);
+        assert_eq!(delete_command("/etc"), None);
+        assert_eq!(delete_command("tmp"), None, "only full paths");
+        assert_eq!(delete_command("/srv/it's; rm x").unwrap(), r"rm -rf -- '/srv/it'\''s; rm x'");
+    }
+
+    #[test]
+    fn folder_sizes_add_up_across_disks() {
+        let out = "R /\nD 500 /var\nD 9000 /srv\nD 20000 /\nR /srv/data\nD 70000 /srv/data/my films\nD 80000 /srv/data\nR /srv/data/old\nD 1000 /srv/data/old\nS /proc\nS /run\n";
+        let sizes = parse_sizes("/", out);
+        let kb = |p: &str| sizes.folders[p] / 1024;
+        assert_eq!(kb("/srv/data/my films"), 70000);
+        assert_eq!(kb("/srv/data"), 81000);
+        assert_eq!(kb("/srv"), 90000);
+        assert_eq!(kb("/"), 101000);
+        assert_eq!(kb("/var"), 500);
+
+        let mut cache = SizeCache::default();
+        assert_eq!(cache.get("/var"), None);
+        cache.add(sizes);
+        assert_eq!(cache.get("/var"), Some(FolderSize::Bytes(500 * 1024)));
+        assert_eq!(cache.get("/var/tiny/deep"), Some(FolderSize::Small));
+        assert_eq!(cache.get("/proc/1"), None);
+        assert_eq!(cache.get("/running"), Some(FolderSize::Small), "/run is skipped, /running is not");
+
+        cache.removed("/srv/data/my films", 0);
+        assert_eq!(cache.get("/srv/data"), Some(FolderSize::Bytes(11000 * 1024)));
+        assert_eq!(cache.get("/"), Some(FolderSize::Bytes(31000 * 1024)));
+        assert_eq!(cache.get("/var"), Some(FolderSize::Bytes(500 * 1024)));
+
+        // Measuring one folder again only replaces that part.
+        cache.add(parse_sizes("/srv", "R /srv\nD 5 /srv\n"));
+        assert_eq!(cache.get("/srv"), Some(FolderSize::Bytes(5 * 1024)));
+        assert_eq!(cache.get("/srv/data"), Some(FolderSize::Small));
+        assert_eq!(cache.get("/var"), Some(FolderSize::Bytes(500 * 1024)));
+    }
+
+    #[tokio::test]
+    async fn virtual_and_unreadable_folders_say_so() {
+        use crate::system::{fake::FakeRemote, Privilege};
+        let none = Privilege::default();
+        let error = sizes(&FakeRemote::new().answer("du -kx", "VIRTUAL\n"), &none, "/proc").await.unwrap_err();
+        assert!(error.to_string().contains("takes no space"));
+        let denied = crate::ssh::ExecOutput { stdout: "R /a\nD 4 /a\n".into(), stderr: "du: cannot read directory '/a/b': Permission denied\n".into(), code: Some(0) };
+        assert!(sizes(&FakeRemote::new().answer_full("du -kx", denied), &none, "/a/").await.unwrap().incomplete);
+        assert!(sizes(&FakeRemote::new(), &none, "/gone").await.is_err());
+        assert!(sizes_script("/srv/it's").starts_with(r"D='/srv/it'\''s'"));
     }
 
     #[test]
