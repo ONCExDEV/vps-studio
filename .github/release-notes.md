@@ -1,18 +1,28 @@
-## VPS Studio 2.0.0
+## VPS Studio 2.1.0
 
 **Download:** [Windows](https://github.com/ONCExDEV/vps-studio/releases/latest/download/VPS-Studio.exe) · [Linux](https://github.com/ONCExDEV/vps-studio/releases/latest/download/VPS-Studio-linux-x86_64.tar.gz) · [macOS](https://github.com/ONCExDEV/vps-studio/releases/latest/download/VPS-Studio-macos.zip)
 
-A full rebuild of VPS Studio as a native app, written in Rust. It starts in a moment, uses a fraction of the memory, and runs on Windows, Linux and macOS.
+Clearer, quicker, and easier on your server.
 
 ### New
-- **Native and fast.** No browser engine inside: one small program, nothing to install.
-- **Live monitoring** with alerts: CPU, memory, disks, network, disk I/O, temperatures.
-- **Terminal** with tabs, full colour and mouse support (htop, vim, tmux).
-- **Files and editor.** Browse, upload, download, and edit files of any size; huge logs open instantly.
-- **Processes, services, logs, security checks and tunnels**, each on its own page.
-- **Admin rights that just work.** Root, passwordless sudo, doas, or sudo with a password that is saved encrypted and used for you.
-- **AI assistants (MCP).** Let Claude and other assistants read your servers' health, off by default.
-- **One-click updates** from this page, checked against GitHub's checksum.
+- **Folder sizes in one click.** The new Sizes button in Files shows how big every folder is. *Measure the whole server* in the menu does it for everything at once, and you can sort by biggest first.
+- **A security page you can read.** What to fix first is on top. Every finding says why it matters and what to do, with a command to copy.
+- **Logs in plain words.** Firewall and common kernel messages are explained, and harmless network noise no longer hides the real warnings.
+- **Checkboxes you can see**, with a clear outline and a filled tick.
+
+### Better
+- A slow command no longer holds up the other pages.
+- Folders are deleted on the server itself where possible, instead of file by file.
+- Long file lists and logs take less work to draw.
+- Folder downloads show how much there is to go.
+
+### Fixed
+- Stop, cancel and timeouts now really end the command on the server.
+- Automatic updates were shown as turned on when they were only installed.
+- An outdated package list is now pointed out, instead of just saying there are no updates.
+- Following a log now shows the same lines as reloading it when admin is unlocked.
+
+VPS Studio is now under the Apache 2.0 license.
 
 ### Which file do I need?
 | File | |
