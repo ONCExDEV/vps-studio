@@ -230,7 +230,7 @@ impl Updates {
             });
             ui.add_space(14.0);
             for (i, place) in shortcut::PLACES.into_iter().enumerate() {
-                ui.checkbox(&mut picked[i], RichText::new(place.label()).color(TEXT));
+                w::checkbox(ui, &mut picked[i], place.label());
             }
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {

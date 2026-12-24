@@ -94,7 +94,7 @@ impl Prompts {
                         r.request_focus();
                     }
                     ui.add_space(10.0);
-                    ui.checkbox(&mut self.remember, RichText::new("Remember in the encrypted vault").color(TEXT_2));
+                    w::checkbox(ui, &mut self.remember, "Remember in the encrypted vault");
                     ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::button(ui, Kind::Primary, None, "Sign in").clicked() || enter {
@@ -125,7 +125,7 @@ impl Prompts {
                     }
                     let only_password = prompts.len() == 1 && !prompts[0].echo && prompts[0].text.to_lowercase().contains("password");
                     if only_password {
-                        ui.checkbox(&mut self.remember, RichText::new("Remember in the encrypted vault").color(TEXT_2));
+                        w::checkbox(ui, &mut self.remember, "Remember in the encrypted vault");
                     }
                     ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

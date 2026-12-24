@@ -381,7 +381,7 @@ impl Home {
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for (h, selected) in hosts.iter_mut() {
                         ui.horizontal(|ui| {
-                            ui.checkbox(selected, "");
+                            w::checkbox(ui, selected, "");
                             ui.label(RichText::new(&h.alias).color(TEXT));
                             ui.label(RichText::new(format!("{}@{}:{}", if h.user.is_empty() { "?" } else { &h.user }, h.host, h.port)).font(mono(12.0)).color(TEXT_3));
                         });
@@ -455,7 +455,7 @@ impl Home {
                         w::password(ui, &mut ed.password, "", full);
                     });
                     if saved {
-                        ui.checkbox(&mut ed.clear_password, RichText::new("Forget the saved password").color(TEXT_2));
+                        w::checkbox(ui, &mut ed.clear_password, "Forget the saved password");
                         ui.add_space(6.0);
                     }
                 }
@@ -487,7 +487,7 @@ impl Home {
                         w::password(ui, &mut ed.sudo, "", full - 20.0);
                     });
                     if saved {
-                        ui.checkbox(&mut ed.clear_sudo, RichText::new("Forget the saved sudo password").color(TEXT_2));
+                        w::checkbox(ui, &mut ed.clear_sudo, "Forget the saved sudo password");
                         ui.add_space(6.0);
                     }
                 }

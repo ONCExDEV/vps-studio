@@ -400,7 +400,7 @@ impl App {
             let enter = w::submitted(ui, &r);
             if saved_server {
                 ui.add_space(10.0);
-                ui.checkbox(&mut ws.unlock_remember, RichText::new("Remember for this server").color(TEXT_2));
+                w::checkbox(ui, &mut ws.unlock_remember, "Remember for this server");
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {

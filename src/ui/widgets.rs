@@ -256,6 +256,44 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     response
 }
 
+/// A tick box with a label. The empty box has a clear outline and a ticked one
+/// is filled, so the state is visible at a glance on every background.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    const BOX: f32 = 18.0;
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), body(13.0), TEXT);
+    let width = if label.is_empty() { BOX } else { BOX + 9.0 + galley.size().x };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let ticked = *on;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, ticked, label));
+    let hovered = response.hovered();
+    let square = Rect::from_min_size(Pos2::new(rect.left(), rect.center().y - BOX / 2.0), Vec2::splat(BOX));
+    let (fill, line) = match (ticked, hovered) {
+        (true, false) => (ACCENT, ACCENT),
+        (true, true) => (ACCENT_HOVER, ACCENT_HOVER),
+        (false, false) => (BG, TEXT_3),
+        (false, true) => (BG, TEXT),
+    };
+    ui.painter().rect(square, 5.0, fill, Stroke::new(1.5, line), StrokeKind::Inside);
+    if ticked {
+        let at = |x: f32, y: f32| square.min + vec2(x, y) * BOX;
+        ui.painter().add(Shape::line(vec![at(0.25, 0.53), at(0.43, 0.70), at(0.75, 0.33)], Stroke::new(2.2, ACCENT_INK)));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(square.expand(2.0), 7.0, Stroke::new(1.0, ACCENT_HOVER), StrokeKind::Outside);
+    }
+    if !label.is_empty() {
+        ui.painter().galley_with_override_text_color(Pos2::new(square.right() + 9.0, rect.center().y - galley.size().y / 2.0), galley, if ticked || hovered { TEXT } else { TEXT_2 });
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
 /// A row with a label and description on the left and a control on the right.
 pub fn setting_row(ui: &mut Ui, label: &str, help: &str, control: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
