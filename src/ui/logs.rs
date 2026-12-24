@@ -41,6 +41,11 @@ pub struct View {
     incoming: Arc<Mutex<Vec<LogEntry>>>,
     stick_bottom: bool,
     started: bool,
+    /// Goes up when the lines change; the visible ones are only looked up again
+    /// when this, the filter or the level is different.
+    revision: u64,
+    shown_for: Option<(u64, String, Level)>,
+    shown: Vec<usize>,
 }
 
 impl Default for View {
@@ -62,6 +67,9 @@ impl Default for View {
             incoming: Arc::new(Mutex::new(Vec::new())),
             stick_bottom: true,
             started: false,
+            revision: 0,
+            shown_for: None,
+            shown: Vec::new(),
         }
     }
 }
@@ -84,7 +92,13 @@ impl View {
 
     fn query(&self) -> Option<LogQuery> {
         let s = self.source.as_ref()?;
-        Some(LogQuery { kind: s.kind.clone(), id: s.id.clone(), lines: self.lines, max_priority: None, since: String::new(), boot: false })
+        // Asked from the server, so rare errors show up however long ago they were.
+        let max_priority = match self.level {
+            Level::All => None,
+            Level::Warnings => Some(4),
+            Level::Errors => Some(3),
+        };
+        Some(LogQuery { kind: s.kind.clone(), id: s.id.clone(), lines: self.lines, max_priority, since: String::new(), boot: false })
     }
 
     fn load(&mut self, ctx: &egui::Context, cx: &Ctx) {
@@ -92,7 +106,7 @@ impl View {
         let Some(query) = self.query() else { return };
         let session = cx.live.session.clone();
         self.task = Some(Task::spawn(ctx, async move {
-            let privilege = session.privilege.lock().await;
+            let privilege = session.privilege.lock().await.clone();
             logs::read(session.ssh.as_ref(), &privilege, &query).await
         }));
     }
@@ -138,7 +152,7 @@ impl View {
             if self.sources.is_empty() {
                 let session = cx.live.session.clone();
                 self.sources_task = Some(Task::spawn(&ctx, async move {
-                    let privilege = session.privilege.lock().await;
+                    let privilege = session.privilege.lock().await.clone();
                     let profile = session.profile.read().await.clone();
                     logs::sources(session.ssh.as_ref(), &privilege, &profile).await
                 }));
@@ -164,6 +178,7 @@ impl View {
             match r {
                 Ok(result) => {
                     self.entries = result.entries.into();
+                    self.revision += 1;
                     self.notice = result.notice;
                     self.error = None;
                     self.stick_bottom = true;
@@ -180,6 +195,7 @@ impl View {
         let new: Vec<LogEntry> = std::mem::take(&mut *self.incoming.lock());
         if !new.is_empty() {
             self.entries.extend(new);
+            self.revision += 1;
             while self.entries.len() > MAX_LINES {
                 self.entries.pop_front();
             }
@@ -208,9 +224,12 @@ impl View {
                     self.source = Some(s);
                     self.load(&ctx, cx);
                 }
-                w::segmented(ui, &mut self.level, &[(Level::All, "All"), (Level::Warnings, "Warnings+"), (Level::Errors, "Errors")]);
+                let changed = w::segmented(ui, &mut self.level, &[(Level::All, "All"), (Level::Warnings, "Warnings+"), (Level::Errors, "Errors")]);
+                let following = self.follow.is_some() || self.follow_task.is_some();
+                if changed && !following && self.source.as_ref().is_some_and(|s| s.kind == "journal") {
+                    self.load(&ctx, cx);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let following = self.follow.is_some() || self.follow_task.is_some();
                     if following {
                         if w::button(ui, Kind::Primary, Some(Icon::Stop), "Stop").clicked() {
                             self.stop_follow(cx);
@@ -222,7 +241,7 @@ impl View {
                         self.load(&ctx, cx);
                     }
                     if w::icon_button(ui, Icon::Copy, "Copy visible lines").clicked() {
-                        let text: Vec<String> = self.visible().iter().map(|e| format!("{} {} {}", e.time_text, e.source, e.message)).collect();
+                        let text: Vec<String> = self.shown.iter().filter_map(|i| self.entries.get(*i)).map(plain_line).collect();
                         ui.ctx().copy_text(text.join("\n"));
                         cx.success("Copied");
                     }
@@ -243,15 +262,19 @@ impl View {
             w::loading(ui, "Reading log…");
             return;
         }
-        let entries = self.visible();
-        if entries.is_empty() {
-            w::empty(ui, Icon::Logs, "No log lines", if self.filter.is_empty() { "" } else { "Nothing matches the filter." });
+        self.find_visible();
+        if self.shown.is_empty() {
+            w::empty(ui, Icon::Logs, "No log lines", match (self.filter.is_empty(), self.level) {
+                    (false, _) => "Nothing matches the filter.",
+                    (true, Level::All) => "",
+                    (true, _) => "Nothing at this level. That is good news.",
+                });
             return;
         }
         let row_h = 22.0;
         Frame::new().fill(super::terminal::TERM_BG).show(ui, |ui| {
-            let output = ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(self.stick_bottom).show_rows(ui, row_h, entries.len(), |ui, range| {
-                for e in &entries[range] {
+            let output = ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(self.stick_bottom).show_rows(ui, row_h, self.shown.len(), |ui, range| {
+                for e in self.shown[range].iter().filter_map(|i| self.entries.get(*i)) {
                     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().max(1400.0), row_h), Sense::click());
                     if r.hovered() {
                         ui.painter().rect_filled(rect, 0.0, SURFACE_1);
@@ -263,10 +286,10 @@ impl View {
                     let time = e.timestamp.map(|t| fmt::datetime(t / 1000).chars().skip(5).collect::<String>()).unwrap_or_else(|| e.time_text.clone());
                     ui.painter().text(Pos2::new(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, time, mono(12.0), TEXT_4);
                     w::clipped_text(ui, Rect::from_min_size(Pos2::new(rect.left() + 130.0, rect.top()), vec2(150.0, row_h)), &e.source, mono(12.0), ACCENT_HOVER, false);
-                    ui.painter().text(Pos2::new(rect.left() + 290.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.message, mono(12.0), if e.priority >= 6 { TEXT } else { color });
+                    ui.painter().text(Pos2::new(rect.left() + 290.0, rect.center().y), egui::Align2::LEFT_CENTER, e.summary.as_ref().unwrap_or(&e.message), mono(12.0), if e.priority >= 6 { TEXT } else { color });
                     r.context_menu(|ui| {
                         if ui.button("Copy line").clicked() {
-                            ui.ctx().copy_text(format!("{} {} {}", e.time_text, e.source, e.message));
+                            ui.ctx().copy_text(plain_line(e));
                         }
                     });
                 }
@@ -277,17 +300,34 @@ impl View {
         });
     }
 
-    fn visible(&self) -> Vec<LogEntry> {
+    fn find_visible(&mut self) {
+        let key = (self.revision, self.filter.clone(), self.level);
+        if self.shown_for.as_ref() == Some(&key) {
+            return;
+        }
         let needle = self.filter.to_lowercase();
-        self.entries
+        let has = |text: &str| text.to_lowercase().contains(&needle);
+        self.shown = self
+            .entries
             .iter()
-            .filter(|e| match self.level {
+            .enumerate()
+            .filter(|(_, e)| match self.level {
                 Level::All => true,
                 Level::Warnings => e.priority <= 4,
                 Level::Errors => e.priority <= 3,
             })
-            .filter(|e| needle.is_empty() || e.message.to_lowercase().contains(&needle) || e.source.to_lowercase().contains(&needle))
-            .cloned()
-            .collect()
+            .filter(|(_, e)| needle.is_empty() || has(&e.message) || has(&e.source) || e.summary.as_deref().is_some_and(has))
+            .map(|(i, _)| i)
+            .collect();
+        self.shown_for = Some(key);
     }
+}
+
+fn time_of(e: &LogEntry) -> String {
+    e.timestamp.map(|t| fmt::datetime(t / 1000)).unwrap_or_else(|| e.time_text.clone())
+}
+
+/// A line as it is copied: always the server's own words.
+fn plain_line(e: &LogEntry) -> String {
+    format!("{} {} {}", time_of(e), e.source, e.message)
 }
