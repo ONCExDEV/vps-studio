@@ -28,6 +28,7 @@ base64 = "0.22"
 aes-gcm = "0.10"
 sha2 = "0.10"
 async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "links"] }
 ropey = "1.6.1"
 alacritty_terminal = "0.26.0"
