@@ -32,6 +32,9 @@ pub struct Check {
     pub title: String,
     pub status: Status,
     pub detail: String,
+    /// Why this matters, in one plain sentence.
+    pub why: String,
+    /// What to do about it.
     pub advice: String,
     pub fix: Option<String>,
     pub weight: u32,
@@ -50,6 +53,37 @@ pub struct SecurityReport {
     pub unknown_count: usize,
     pub failed_logins: Option<u64>,
     pub shell_users: Vec<String>,
+}
+
+/// Why a check matters, for someone who does not do this every day.
+fn why(id: &str) -> &'static str {
+    match id {
+        "ssh-password" => "Bots try passwords on every server all day long. A key cannot be guessed.",
+        "ssh-root" => "Everyone knows the name \"root\", and getting in as root gives full control at once.",
+        "ssh-empty" => "An account without a password is an open door.",
+        "ssh-tries" => "The more guesses one connection gets, the faster passwords can be tried.",
+        "ssh-x11" => "It lets the server reach into your own screen, and servers rarely need it.",
+        "ssh-crypto" => "Old encryption has known weaknesses that modern ones do not.",
+        "firewall" => "A firewall makes sure only the services you chose can be reached.",
+        "firewall-default" => "With \"allow\" as the default, every new service is public until you notice.",
+        "exposed-sensitive" => "Databases and admin services are often taken over within hours when anyone can reach them.",
+        "exposed-other" => "Every port that is open is one more program that has to be kept safe.",
+        "docker-bypass" => "Docker writes its own firewall rules, so these ports are open even if ufw says they are not.",
+        "bruteforce" => "Without it, someone can keep guessing passwords forever.",
+        "updates" => "Most break-ins use holes for which an update already exists.",
+        "auto-updates" => "Security holes are used within days; an automatic update closes them while you sleep.",
+        "reboot" => "Until the restart, the old version with its known problems keeps running.",
+        "uid0" => "Such an account has the same total control as root, under a less obvious name.",
+        "empty-passwords" => "Anyone who reaches a login prompt can use such an account.",
+        "sudo-nopasswd" => "Anyone who gets into such an account is root right away.",
+        "mac" => "AppArmor and SELinux limit what a service can do after it has been broken into.",
+        "time" => "Logs, certificates and two-factor codes only work when the clock is right.",
+        "world-writable" => "Any program on the server could change these settings.",
+        "suid" => "These programs run with their owner's rights, often root. Attackers leave them behind as a back door.",
+        "root-web" => "A hole in the website would give away the whole server instead of just the website.",
+        "failed-logins" => "Guessing goes on everywhere; it is only a problem when passwords are allowed.",
+        _ => "",
+    }
 }
 
 fn updates_script(profile: &SystemProfile) -> String {
@@ -89,14 +123,23 @@ fn script(profile: &SystemProfile) -> String {
         section("updates", &updates_script(profile)),
         section(
             "autoupdate",
-            "systemctl is-enabled unattended-upgrades 2>/dev/null; grep -hE 'Unattended-Upgrade \"1\"' /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null; \
+            // The settings apt really uses. That the unattended-upgrades service is
+            // enabled says nothing: it only finishes work at shutdown.
+            "command -v unattended-upgrade >/dev/null 2>&1 && echo uu-installed; apt-config dump 2>/dev/null | grep '^APT::Periodic::'; \
+             echo \"apt-timer $(systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null)\"; \
              for t in dnf-automatic.timer dnf-automatic-install.timer dnf5-automatic.timer yum-cron; do systemctl is-enabled $t 2>/dev/null | sed \"s/^/$t /\"; done; true",
         ),
         section(
             "reboot",
             "[ -f /var/run/reboot-required ] && echo required; command -v needs-restarting >/dev/null 2>&1 && { needs-restarting -r >/dev/null 2>&1; [ $? -eq 1 ] && echo required; }; \
-             [ -d \"/lib/modules/$(uname -r)\" ] || [ -d \"/usr/lib/modules/$(uname -r)\" ] || echo kernel-missing; true",
+             r=$(uname -r); if ls -d /lib/modules/*/ >/dev/null 2>&1 && ! systemd-detect-virt -c -q 2>/dev/null; then \
+             [ -d \"/lib/modules/$r\" ] || echo kernel-missing; \
+             flavour() { printf '%s' \"$1\" | sed -E 's/^[0-9.]+(\\+[a-z0-9]+)?(-[0-9]+)?-?//'; }; f=$(flavour \"$r\"); \
+             [ -n \"$f\" ] && n=$(for v in /boot/vmlinuz-*; do v=${v#/boot/vmlinuz-}; [ \"$(flavour \"$v\")\" = \"$f\" ] && echo \"$v\"; done | sort -V 2>/dev/null | tail -1) && \
+             [ -n \"$n\" ] && [ \"$n\" != \"$r\" ] && [ \"$(printf '%s\\n' \"$r\" \"$n\" | sort -V | tail -1)\" = \"$n\" ] && echo \"kernel-newer $n\"; fi; true",
         ),
+        // When the list of available updates was last fetched, and the time now.
+        section("listage", "stat -c %Y /var/lib/apt/lists /var/lib/apt/lists/partial /var/lib/apt/periodic/update-success-stamp 2>/dev/null | sort -n | tail -1; date +%s"),
         section("uid0", "awk -F: '$3==0 {print $1}' /etc/passwd"),
         section("shells", "awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ {print $1}' /etc/passwd"),
         section("shadowreadable", "test -r /etc/shadow && echo yes"),
@@ -130,6 +173,14 @@ fn sshd_value(text: &str, key: &str) -> Option<String> {
             None
         }
     })
+}
+
+/// Does a login always need a key, even when passwords count as a second step?
+/// `AuthenticationMethods` lists alternatives; each one must include a key.
+fn key_always_required(text: &str) -> bool {
+    let line = text.lines().map(str::trim).find(|l| l.split_whitespace().next().is_some_and(|k| k.eq_ignore_ascii_case("authenticationmethods")));
+    let mut methods = line.unwrap_or("").split_whitespace().skip(1).peekable();
+    methods.peek().is_some() && methods.all(|m| m.to_lowercase().split(',').any(|step| step.starts_with("publickey")))
 }
 
 fn ssh_service(profile: &SystemProfile) -> &'static str {
@@ -358,6 +409,16 @@ const SENSITIVE_PORTS: &[(u16, &str)] = &[
 
 const EXPECTED_PUBLIC: &[u16] = &[22, 80, 443];
 
+/// Databases and admin services that should not be open to everyone.
+pub fn is_sensitive_port(port: u16) -> bool {
+    SENSITIVE_PORTS.iter().any(|(n, _)| *n == port)
+}
+
+/// SSH and websites: meant to be reachable.
+pub fn is_expected_port(port: u16) -> bool {
+    EXPECTED_PUBLIC.contains(&port)
+}
+
 pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> SecurityReport {
     let data = blocks(output);
     let listeners = ports::parse(&data);
@@ -366,9 +427,10 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     let root_view = elevated || profile.uid == 0;
     let mut checks: Vec<Check> = Vec::new();
     let mut add = |id: &str, category: &str, title: &str, status: Status, detail: String, advice: &str, fix: Option<String>, weight: u32, needs_root: bool| {
+        let why = why(id).to_owned();
         // A fix only makes sense for something that needs fixing.
         let fix = fix.filter(|_| matches!(status, Status::Warn | Status::Risk));
-        checks.push(Check { id: id.into(), category: category.into(), title: title.into(), status, detail, advice: advice.into(), fix, weight, needs_root });
+        checks.push(Check { id: id.into(), category: category.into(), title: title.into(), status, detail, why, advice: advice.into(), fix, weight, needs_root });
     };
 
     // ---------------------------------------------------------------- SSH
@@ -390,22 +452,30 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     let unknown_ssh = "The SSH configuration could not be read".to_owned();
 
     let password_auth = setting("passwordauthentication", "yes");
+    // PAM can ask for the same password through "keyboard-interactive".
+    let on = |value: Option<String>| value.as_deref() == Some("yes");
+    let keyboard = on(setting("kbdinteractiveauthentication", "yes")) && on(setting("usepam", "no"));
+    let key_required = key_always_required(if have_effective { effective } else { files });
+    let keys_only = password_auth.is_some() && (key_required || (password_auth.as_deref() == Some("no") && !keyboard));
     add(
         "ssh-password",
         "ssh",
         "Password login over SSH",
         match password_auth.as_deref() {
-            Some("no") => Status::Ok,
-            Some(_) => Status::Risk,
             None => Status::Unknown,
+            Some(_) if keys_only => Status::Ok,
+            Some("no") => Status::Warn,
+            Some(_) => Status::Risk,
         },
         match password_auth.as_deref() {
-            Some("no") => "Turned off: only keys can log in".into(),
-            Some(v) => format!("PasswordAuthentication is {v}: anyone can try to guess passwords"),
             None => unknown_ssh.clone(),
+            Some(_) if key_required => "A key is always needed to log in".into(),
+            Some("no") if keys_only => "Turned off: only keys can log in".into(),
+            Some("no") => "Turned off, but \"keyboard-interactive\" login is still on and usually accepts the same password".into(),
+            Some(_) => "Turned on: anyone can try to guess a password".into(),
         },
-        "Use SSH keys and turn password login off. Make sure your key works before you do this.",
-        Some(sshd_fix(profile, include, "PasswordAuthentication no")),
+        "Log in with an SSH key and turn password login off. Make sure your key works before you do this.",
+        Some(sshd_fix_lines(profile, include, &["PasswordAuthentication no", "KbdInteractiveAuthentication no"])),
         20,
         !readable,
     );
@@ -582,7 +652,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     add(
         "exposed-sensitive",
         "firewall",
-        "Databases and admin services on the internet",
+        "Databases and admin ports open to everyone",
         if !sensitive.is_empty() {
             Status::Risk
         } else if unknown_ports {
@@ -644,7 +714,6 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     // -------------------------------------------------- brute force guard
     let guards: Vec<&str> = block(&data, "guards").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let jails = block(&data, "f2b").split(':').nth(1).map(|j| j.trim().to_owned()).unwrap_or_default();
-    let keys_only = password_auth.as_deref() == Some("no");
     add(
         "bruteforce",
         "access",
@@ -664,11 +733,11 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
                 format!("{names} is running (jails: {jails})")
             }
         } else if keys_only {
-            "No fail2ban or similar, but password login is off, which matters most".into()
+            "No fail2ban or similar, but only keys can log in, which matters most".into()
         } else {
             "No fail2ban, sshguard or CrowdSec is running".into()
         },
-        "fail2ban blocks addresses that keep failing to log in.",
+        "Install fail2ban: it blocks addresses that keep failing to log in.",
         (guards.is_empty()).then(|| {
             let mut command = install(profile, "fail2ban");
             if profile.init == InitSystem::Systemd {
@@ -684,6 +753,12 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     let updates_text = block(&data, "updates").trim();
     let numbers: Vec<i64> = updates_text.lines().last().unwrap_or("").split(';').map(|v| num(v, -1i64)).collect();
     let (total, security) = (numbers.first().copied().unwrap_or(-1), numbers.get(1).copied().unwrap_or(-1));
+    // "0 updates" means little when the list itself is old.
+    let ages: Vec<i64> = block(&data, "listage").lines().map(|l| num(l, 0i64)).collect();
+    let stale = match ages[..] {
+        [fetched, now] if fetched > 0 => Some((now - fetched) / 86_400).filter(|days| *days > 7),
+        _ => None,
+    };
     add(
         "updates",
         "updates",
@@ -692,7 +767,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
             Status::Unknown
         } else if security > 0 {
             Status::Risk
-        } else if total > 0 {
+        } else if total > 0 || stale.is_some() {
             Status::Warn
         } else {
             Status::Ok
@@ -703,17 +778,26 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
             format!("{security} security update{} and {total} in total", if security == 1 { "" } else { "s" })
         } else if total > 0 {
             format!("{total} update{} waiting", if total == 1 { "" } else { "s" })
+        } else if let Some(days) = stale {
+            format!("None known, but this server last looked for updates {days} days ago")
         } else {
-            "Everything is up to date (as of the last package list refresh)".into()
+            "Everything is up to date".into()
         },
         "Install updates regularly, security updates as soon as possible.",
-        if total > 0 { upgrade(profile) } else { None },
+        if total > 0 || stale.is_some() { upgrade(profile) } else { None },
         15,
         false,
     );
 
     let auto = block(&data, "autoupdate");
-    let auto_on = auto.lines().any(|l| l.trim() == "enabled" || l.contains("Unattended-Upgrade \"1\"") || (l.contains(".timer") && l.trim_end().ends_with("enabled")));
+    let periodic = |key: &str| auto.lines().find_map(|l| l.trim().strip_prefix("APT::Periodic::")?.strip_prefix(key)?.trim().strip_prefix('"')?.strip_suffix("\";").map(str::to_owned));
+    let apt_installed = auto.lines().any(|l| l.trim() == "uu-installed");
+    let apt_switched_on = periodic("Unattended-Upgrade").is_some_and(|v| v != "0") && periodic("Enable").is_none_or(|v| v != "0");
+    let apt_timer_off = auto.lines().any(|l| matches!(l.trim(), "apt-timer disabled" | "apt-timer masked"));
+    let auto_on = match profile.package_manager {
+        PackageManager::Apt => apt_installed && apt_switched_on && !apt_timer_off,
+        _ => auto.lines().any(|l| matches!(l.split_whitespace().collect::<Vec<_>>()[..], [_, "enabled"])),
+    };
     let auto_supported = matches!(profile.package_manager, PackageManager::Apt | PackageManager::Dnf | PackageManager::Yum);
     add(
         "auto-updates",
@@ -730,12 +814,18 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
             "Not checked on this distribution".into()
         } else if auto_on {
             "Turned on".into()
+        } else if apt_installed && !apt_switched_on {
+            "The program is installed, but it is not switched on, so nothing is updated by itself".into()
+        } else if apt_installed && apt_timer_off {
+            "Set up, but the daily timer that starts it is off".into()
         } else {
             "Not turned on".into()
         },
         "Let the server install security updates by itself.",
         match profile.package_manager {
-            PackageManager::Apt if !auto_on => Some("sudo apt-get install -y unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades".into()),
+            PackageManager::Apt if !auto_on => Some(
+                "sudo apt-get install -y unattended-upgrades && printf 'APT::Periodic::Update-Package-Lists \"1\";\\nAPT::Periodic::Unattended-Upgrade \"1\";\\n' | sudo tee /etc/apt/apt.conf.d/20auto-upgrades && sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer".into(),
+            ),
             PackageManager::Dnf if !auto_on => Some("sudo dnf install -y dnf-automatic && sudo systemctl enable --now dnf-automatic-install.timer".into()),
             _ => None,
         },
@@ -744,14 +834,17 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     );
 
     let reboot = block(&data, "reboot");
-    let needs_reboot = reboot.contains("required") || reboot.contains("kernel-missing");
+    let newer = reboot.lines().find_map(|l| l.strip_prefix("kernel-newer "));
+    let needs_reboot = reboot.contains("required") || reboot.contains("kernel-missing") || newer.is_some();
     add(
         "reboot",
         "updates",
         "Restart after updates",
         if needs_reboot { Status::Warn } else { Status::Ok },
-        if reboot.contains("kernel-missing") {
-            "A newer kernel is installed; the running one is outdated".into()
+        if let Some(kernel) = newer {
+            format!("Kernel {} is installed, but the older one is still running", kernel.trim())
+        } else if reboot.contains("kernel-missing") {
+            "The kernel was replaced by an update; the old one is still running".into()
         } else if needs_reboot {
             "Installed updates need a restart to take effect".into()
         } else {
@@ -832,7 +925,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
         } else {
             broad.iter().map(|r| r.describe()).collect::<Vec<_>>().join(" · ")
         },
-        "Anyone who gets into such an account is root right away. Keep NOPASSWD to accounts that really need it, and to fixed commands such as one systemctl restart.",
+        "Keep NOPASSWD to accounts that really need it, and to fixed commands such as one systemctl restart.",
         None,
         3,
         !sudoers_readable,
@@ -844,7 +937,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     add(
         "mac",
         "system",
-        "Mandatory access control",
+        "Limits on what services can do",
         if apparmor || selinux == "enforcing" { Status::Ok } else { Status::Warn },
         if apparmor {
             "AppArmor is enabled".into()
@@ -853,7 +946,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
         } else {
             "Neither AppArmor nor SELinux is active".into()
         },
-        "AppArmor or SELinux limits what a compromised service can do.",
+        "Turn on AppArmor (Debian, Ubuntu) or SELinux (Fedora, RHEL).",
         (selinux == "permissive").then(|| "sudo setenforce 1  # and set SELINUX=enforcing in /etc/selinux/config".to_owned()),
         5,
         false,
@@ -882,7 +975,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
         } else {
             "Could not tell whether the clock is synchronised".into()
         },
-        "Correct time matters for logs, certificates and 2FA codes.",
+        "Turn on time synchronisation.",
         (profile.init == InitSystem::Systemd && !synced && !has_daemon).then(|| "sudo timedatectl set-ntp true".to_owned()),
         3,
         false,
@@ -905,7 +998,7 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
     add(
         "suid",
         "system",
-        "Set-user-ID programs in unusual places",
+        "Programs with extra rights in unusual places",
         if suid.is_empty() { Status::Ok } else { Status::Warn },
         if suid.is_empty() { "None in /usr/local, /opt, /home, /tmp or /srv".into() } else { suid.join(", ") },
         "Programs that run as their owner (often root) belong in system folders only. Check where these came from.",
@@ -938,11 +1031,12 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
         "Failed SSH logins",
         Status::Info,
         match failed_logins {
+            Some(0) if !root_view => "None seen, but without admin rights only part of the log can be read".into(),
             Some(n) if profile.has_journal => format!("{n} in the last 24 hours"),
             Some(n) => format!("{n} in the current log files"),
             None => "Could not be counted".into(),
         },
-        "Many failures mean someone is guessing; fail2ban and key-only login stop that.",
+        "Nothing to do when only keys can log in. Otherwise turn password login off.",
         None,
         0,
         false,
@@ -960,6 +1054,8 @@ pub fn analyse(output: &str, profile: &SystemProfile, elevated: bool) -> Securit
         })
         .sum();
     let score = ((points / max as f64) * 100.0).round() as u32;
+    // One open door is enough: with a risk left, the result is never "good".
+    let score = if checks.iter().any(|c| c.status == Status::Risk) { score.min(74) } else { score };
     let unknown_count = checks.iter().filter(|c| c.status == Status::Unknown).count();
 
     SecurityReport {
@@ -1013,7 +1109,7 @@ mod tests {
             ("guards", "fail2ban-server"),
             ("f2b", "`- Jail list:\tsshd"),
             ("updates", "0;0"),
-            ("autoupdate", "enabled"),
+            ("autoupdate", "uu-installed\nAPT::Periodic::Unattended-Upgrade \"1\";\napt-timer enabled"),
             ("uid0", "root"),
             ("shadowreadable", "yes"),
             ("sudoersreadable", "yes"),
@@ -1144,5 +1240,76 @@ mod tests {
         let fix = check.fix.as_ref().unwrap();
         assert!(fix.contains(r#""Ciphers -aes128-cbc" "MACs -umac-64@openssh.com""#), "{fix}");
         assert!(fix.contains("mv \"$F.bak\" \"$F\""), "the change is undone when sshd rejects it: {fix}");
+    }
+
+    #[test]
+    fn automatic_updates_must_really_be_switched_on() {
+        let detail = |auto: &str| {
+            let report = analyse(&out(&[("autoupdate", auto)]), &ubuntu(), true);
+            let check = find(&report, "auto-updates");
+            (check.status, check.detail.clone(), check.fix.clone())
+        };
+        let (status, text, fix) = detail("uu-installed\napt-timer enabled");
+        assert_eq!(status, Status::Warn, "installed is not the same as on");
+        assert!(text.contains("not switched on"));
+        assert!(fix.unwrap().contains(r#"'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'"#));
+        assert_eq!(detail("uu-installed\nAPT::Periodic::Unattended-Upgrade \"0\";\napt-timer enabled").0, Status::Warn);
+        assert_eq!(detail("uu-installed\nAPT::Periodic::Unattended-Upgrade \"1\";\napt-timer masked").0, Status::Warn);
+        assert_eq!(detail("uu-installed\nAPT::Periodic::Enable \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\napt-timer enabled").0, Status::Ok);
+        let fedora = profile::parse(&profile::tests::fixture("ID=fedora", "systemd", "systemctl dnf", "none", true));
+        let status = |auto: &str| find(&analyse(&out(&[("autoupdate", auto)]), &fedora, true), "auto-updates").status;
+        assert_eq!(status("apt-timer \ndnf-automatic.timer disabled"), Status::Warn);
+        assert_eq!(status("apt-timer \ndnf-automatic-install.timer enabled"), Status::Ok);
+    }
+
+    #[test]
+    fn an_old_package_list_is_not_up_to_date() {
+        let now = 1_800_000_000i64;
+        let check = |days: i64| {
+            let report = analyse(&out(&[("updates", "0;0"), ("listage", &format!("{}\n{now}", now - days * 86_400))]), &ubuntu(), true);
+            let c = find(&report, "updates");
+            (c.status, c.detail.clone(), c.fix.is_some())
+        };
+        assert_eq!(check(1), (Status::Ok, "Everything is up to date".into(), false));
+        assert_eq!(check(30), (Status::Warn, "None known, but this server last looked for updates 30 days ago".into(), true));
+    }
+
+    #[test]
+    fn passwords_through_pam_are_noticed() {
+        let status = |sshd: &str| find(&analyse(&out(&[("sshd", sshd), ("sshdreadable", "yes")]), &ubuntu(), true), "ssh-password").status;
+        assert_eq!(status("passwordauthentication no\nkbdinteractiveauthentication no\nusepam yes"), Status::Ok);
+        assert_eq!(status("passwordauthentication no\nkbdinteractiveauthentication yes\nusepam yes"), Status::Warn);
+        assert_eq!(status("passwordauthentication yes\nkbdinteractiveauthentication no"), Status::Risk);
+        let two_factor = "passwordauthentication no\nkbdinteractiveauthentication yes\nusepam yes\nauthenticationmethods ";
+        assert_eq!(status(&format!("{two_factor}publickey,keyboard-interactive")), Status::Ok, "a key plus a code is stronger, not weaker");
+        assert_eq!(status(&format!("{two_factor}publickey keyboard-interactive")), Status::Warn, "either one is enough here");
+        assert_eq!(status(&format!("{two_factor}any")), Status::Warn);
+    }
+
+    #[test]
+    fn a_waiting_kernel_asks_for_a_restart() {
+        let check = |reboot: &str| find(&analyse(&out(&[("reboot", reboot)]), &ubuntu(), true), "reboot").clone();
+        assert_eq!(check("").status, Status::Ok);
+        let newer = check("kernel-newer 6.12.118+deb13-amd64");
+        assert_eq!(newer.status, Status::Warn);
+        assert_eq!(newer.detail, "Kernel 6.12.118+deb13-amd64 is installed, but the older one is still running");
+    }
+
+    #[test]
+    fn one_risk_keeps_the_grade_down_and_every_check_says_why() {
+        let report = analyse(
+            &out(&[
+                ("sshd", "permitrootlogin no\npasswordauthentication no\nmaxauthtries 3"),
+                ("sshdreadable", "yes"),
+                ("worldwritable", "/etc/passwd"),
+                ("apparmor", "Y"),
+            ]),
+            &ubuntu(),
+            true,
+        );
+        assert!(report.score <= 74, "{}", report.score);
+        for c in &report.checks {
+            assert!(!c.why.is_empty(), "{} has no reason", c.id);
+        }
     }
 }
