@@ -5,6 +5,8 @@ fn main() {
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "VPS Studio");
         res.set("FileDescription", "VPS Studio");
+        res.set("CompanyName", "ONCExDEV");
+        res.set("LegalCopyright", "Copyright (C) 2026 ONCExDEV. Apache License 2.0.");
         let _ = res.compile();
     }
 }
